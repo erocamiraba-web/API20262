@@ -1,65 +1,103 @@
+
 import { conmysql } from '../bd.js'
 
-// LISTAR TODOS LOS PEDIDOS (CON CLIENTE, USUARIO Y TOTAL CALCULADO)
+const parseId = (idParam) => {
+    const num = Number(idParam)
+    return Number.isInteger(num) && num > 0 ? num : null
+}
+
+const parseNumeroSeguro = (valor, fallback = 0) => {
+    if (valor === undefined || valor === null || String(valor).trim() === '') {
+        return fallback
+    }
+
+    const num = Number(valor)
+    return Number.isFinite(num) ? num : fallback
+}
+
+// LISTAR TODOS LOS PEDIDOS - GET
 export const getPedidos = async (req, res) => {
     try {
-        const [result] = await conmysql.query(
-            `SELECT
+        const sql = `
+            SELECT
                 p.ped_id,
                 p.ped_numero,
                 p.cli_id,
                 c.cli_nombre,
-                c.cli_identificacion,
+                c.cli_apellido,
                 p.usr_id,
-                u.usr_nombre AS vendedor,
-                p.ped_fecha,
                 p.ped_estado,
                 p.ped_observacion,
-                p.ped_fecha_actualizacion,
-                COALESCE(SUM(d.det_subtotal), 0) AS total
-             FROM pedidos p
-             INNER JOIN clientes c ON p.cli_id = c.cli_id
-             INNER JOIN usuarios u ON p.usr_id = u.usr_id
-             LEFT JOIN pedidos_detalle d ON p.ped_id = d.ped_id
-             GROUP BY p.ped_id
-             ORDER BY p.ped_id DESC`
-        )
+                p.ped_fecha,
+                COALESCE(SUM(d.det_cantidad * d.det_precio), 0) AS total
+            FROM pedidos p
+            LEFT JOIN clientes c ON p.cli_id = c.cli_id
+            LEFT JOIN pedidos_detalle d ON p.ped_id = d.ped_id
+            GROUP BY
+                p.ped_id,
+                p.ped_numero,
+                p.cli_id,
+                c.cli_nombre,
+                c.cli_apellido,
+                p.usr_id,
+                p.ped_estado,
+                p.ped_observacion,
+                p.ped_fecha
+            ORDER BY p.ped_id DESC
+        `
 
-        res.json({
+        const [result] = await conmysql.query(sql)
+
+        return res.json({
+            ok: true,
             total: result.length,
             data: result
         })
+
     } catch (error) {
-        console.error(error)
-        res.status(500).json({ message: 'Error en el servidor' })
+        console.error('Error en getPedidos:', error)
+
+        return res.status(500).json({
+            ok: false,
+            message: 'Error en el servidor al listar pedidos',
+            error: error.message
+        })
     }
 }
 
-// BUSCAR PEDIDO POR ID (INCLUYENDO SUS DETALLES)
+
+// BUSCAR PEDIDO POR ID - GET
 export const getPedidoXID = async (req, res) => {
     try {
-        const [pedidos] = await conmysql.query(
+        const pedId = parseId(req.params.id)
+
+        if (!pedId) {
+            return res.status(400).json({
+                ok: false,
+                message: 'ID de pedido inválido'
+            })
+        }
+
+        const [pedidoRows] = await conmysql.query(
             `SELECT
                 p.ped_id,
                 p.ped_numero,
                 p.cli_id,
                 c.cli_nombre,
-                c.cli_identificacion,
+                c.cli_apellido,
                 p.usr_id,
-                u.usr_nombre AS vendedor,
-                p.ped_fecha,
                 p.ped_estado,
                 p.ped_observacion,
-                p.ped_fecha_actualizacion
+                p.ped_fecha
              FROM pedidos p
-             INNER JOIN clientes c ON p.cli_id = c.cli_id
-             INNER JOIN usuarios u ON p.usr_id = u.usr_id
+             LEFT JOIN clientes c ON p.cli_id = c.cli_id
              WHERE p.ped_id = ?`,
-            [req.params.id]
+            [pedId]
         )
 
-        if (pedidos.length === 0) {
+        if (pedidoRows.length === 0) {
             return res.status(404).json({
+                ok: false,
                 message: 'Pedido no encontrado'
             })
         }
@@ -73,37 +111,42 @@ export const getPedidoXID = async (req, res) => {
                 pr.prod_nombre,
                 d.det_cantidad,
                 d.det_precio,
-                d.det_subtotal
+                (d.det_cantidad * d.det_precio) AS subtotal
              FROM pedidos_detalle d
-             INNER JOIN productos pr ON d.prod_id = pr.prod_id
-             WHERE d.ped_id = ?
-             ORDER BY d.det_id`,
-            [req.params.id]
+             LEFT JOIN productos pr ON d.prod_id = pr.prod_id
+             WHERE d.ped_id = ?`,
+            [pedId]
         )
 
-        const total = detalles.reduce(
-            (acc, item) => acc + Number(item.det_subtotal || 0),
-            0
-        )
-
-        res.json({
+        return res.json({
+            ok: true,
             data: {
-                ...pedidos[0],
-                total,
+                ...pedidoRows[0],
                 detalles
             }
         })
+
     } catch (error) {
-        console.error(error)
-        res.status(500).json({ message: 'Error en el servidor' })
+        console.error('Error en getPedidoXID:', error)
+
+        return res.status(500).json({
+            ok: false,
+            message: 'Error en el servidor al consultar el pedido'
+        })
     }
 }
 
-// CREAR PEDIDO + DETALLES (CON TRANSACCIÓN) - POST
+
+// REGISTRAR PEDIDO Y DETALLES - POST
 export const postPedido = async (req, res) => {
-    const conexion = await conmysql.getConnection()
+    let conexion = null
+    let transaccionActiva = false
 
     try {
+        conexion = await conmysql.getConnection()
+
+        const body = req.body || {}
+
         const {
             ped_numero,
             cli_id,
@@ -111,158 +154,454 @@ export const postPedido = async (req, res) => {
             ped_estado,
             ped_observacion,
             detalles
-        } = req.body
+        } = body
 
-        if (!ped_numero || !cli_id || !usr_id) {
-            conexion.release()
+        const cliIdNum = parseId(cli_id)
+        const usrIdNum = parseId(usr_id)
+
+        if (!cliIdNum || !usrIdNum) {
             return res.status(400).json({
-                message: 'ped_numero, cli_id y usr_id son obligatorios'
+                ok: false,
+                message: 'cli_id y usr_id válidos son obligatorios'
             })
         }
 
         if (!Array.isArray(detalles) || detalles.length === 0) {
-            conexion.release()
             return res.status(400).json({
+                ok: false,
                 message: 'Debe enviar al menos un producto en detalles'
             })
         }
 
         await conexion.beginTransaction()
+        transaccionActiva = true
+
+        let numeroPedido = ped_numero
+            ? String(ped_numero).trim()
+            : ''
+
+        if (!numeroPedido) {
+            const anio = new Date().getFullYear()
+
+            const [[maxRow]] = await conexion.query(
+                'SELECT COALESCE(MAX(ped_id), 0) + 1 AS siguiente FROM pedidos'
+            )
+
+            numeroPedido = `PED-${anio}-${String(maxRow.siguiente).padStart(4, '0')}`
+        }
+
+        const estadoFinal =
+            ped_estado !== undefined && String(ped_estado).trim() !== ''
+                ? String(ped_estado).trim()
+                : 'PENDIENTE'
+
+        const observacionFinal =
+            ped_observacion !== undefined &&
+            ped_observacion !== null &&
+            String(ped_observacion).trim() !== ''
+                ? String(ped_observacion).trim()
+                : null
 
         const [resultPedido] = await conexion.query(
             `INSERT INTO pedidos
                 (ped_numero, cli_id, usr_id, ped_estado, ped_observacion)
              VALUES (?, ?, ?, ?, ?)`,
             [
-                ped_numero,
-                cli_id,
-                usr_id,
-                ped_estado ?? 'PENDIENTE',
-                ped_observacion ?? null
+                numeroPedido,
+                cliIdNum,
+                usrIdNum,
+                estadoFinal,
+                observacionFinal
             ]
         )
 
         const ped_id = resultPedido.insertId
 
         for (const item of detalles) {
-            if (!item.prod_id || !item.det_cantidad || item.det_cantidad <= 0) {
-                throw new Error('Cada detalle debe incluir prod_id y det_cantidad mayor a 0')
+
+            const prodId = parseId(item.prod_id)
+            const cantidad = Number(item.det_cantidad)
+
+            if (
+                !prodId ||
+                !Number.isInteger(cantidad) ||
+                cantidad <= 0
+            ) {
+                throw new Error(
+                    'Cada detalle debe incluir un prod_id válido y una cantidad entera mayor a 0'
+                )
             }
 
-            let precioUnitario = item.det_precio
+            const [prodRows] = await conexion.query(
+                `SELECT
+                    prod_id,
+                    prod_nombre,
+                    prod_precio,
+                    prod_stock,
+                    prod_activo
+                 FROM productos
+                 WHERE prod_id = ?
+                 FOR UPDATE`,
+                [prodId]
+            )
 
-            if (precioUnitario === undefined || precioUnitario === null) {
-                const [prodRows] = await conexion.query(
-                    'SELECT prod_precio FROM productos WHERE prod_id = ?',
-                    [item.prod_id]
+            if (prodRows.length === 0) {
+                throw new Error(`Producto con ID ${prodId} no encontrado`)
+            }
+
+            const producto = prodRows[0]
+
+            if (Number(producto.prod_activo) !== 1) {
+                throw new Error(
+                    `El producto "${producto.prod_nombre}" no está activo`
                 )
-                if (prodRows.length === 0) {
-                    throw new Error(`Producto con id ${item.prod_id} no encontrado`)
-                }
-                precioUnitario = prodRows[0].prod_precio
+            }
+
+            if (Number(producto.prod_stock) < cantidad) {
+                throw new Error(
+                    `Stock insuficiente para "${producto.prod_nombre}". Stock actual: ${producto.prod_stock}`
+                )
+            }
+
+            const precioUnitario =
+                item.det_precio !== undefined &&
+                item.det_precio !== null &&
+                String(item.det_precio).trim() !== ''
+                    ? Number(item.det_precio)
+                    : Number(producto.prod_precio)
+
+            if (!Number.isFinite(precioUnitario) || precioUnitario < 0) {
+                throw new Error('El precio del producto no es válido')
             }
 
             await conexion.query(
                 `INSERT INTO pedidos_detalle
                     (ped_id, prod_id, det_cantidad, det_precio)
                  VALUES (?, ?, ?, ?)`,
-                [ped_id, item.prod_id, item.det_cantidad, precioUnitario]
+                [
+                    ped_id,
+                    prodId,
+                    cantidad,
+                    precioUnitario
+                ]
+            )
+
+            await conexion.query(
+                `UPDATE productos
+                 SET prod_stock = prod_stock - ?
+                 WHERE prod_id = ?`,
+                [cantidad, prodId]
             )
         }
 
         await conexion.commit()
-        conexion.release()
+        transaccionActiva = false
 
         return res.status(201).json({
+            ok: true,
             message: 'Pedido registrado correctamente',
-            ped_id
+            ped_id,
+            ped_numero: numeroPedido
         })
+
     } catch (error) {
-        await conexion.rollback()
-        conexion.release()
-        console.error(error)
+
+        if (transaccionActiva && conexion) {
+            try {
+                await conexion.rollback()
+            } catch (rbError) {
+                console.error('Error en rollback:', rbError)
+            }
+        }
+
+        console.error('Error en postPedido:', error)
 
         if (error.code === 'ER_DUP_ENTRY') {
             return res.status(409).json({
-                message: 'Ya existe un pedido con ese ped_numero'
+                ok: false,
+                message: 'Ya existe un pedido con ese número'
             })
         }
 
-        return res.status(500).json({
+        return res.status(
+            error.code ? 500 : 400
+        ).json({
+            ok: false,
             message: error.message || 'Error al registrar el pedido'
+        })
+
+    } finally {
+        if (conexion) {
+            conexion.release()
+        }
+    }
+}
+
+
+// ACTUALIZAR PEDIDO - PUT
+export const putPedido = async (req, res) => {
+    try {
+        const pedId = parseId(req.params.id)
+
+        if (!pedId) {
+            return res.status(400).json({
+                ok: false,
+                message: 'ID de pedido inválido'
+            })
+        }
+
+        const [filas] = await conmysql.query(
+            'SELECT * FROM pedidos WHERE ped_id = ?',
+            [pedId]
+        )
+
+        if (filas.length === 0) {
+            return res.status(404).json({
+                ok: false,
+                message: 'Pedido no encontrado'
+            })
+        }
+
+        const actual = filas[0]
+        const body = req.body || {}
+
+        const { ped_estado, ped_observacion } = body
+
+        const estadoFinal =
+            ped_estado !== undefined &&
+            String(ped_estado).trim() !== ''
+                ? String(ped_estado).trim()
+                : actual.ped_estado
+
+        const observacionFinal =
+            ped_observacion !== undefined
+                ? (
+                    ped_observacion !== null &&
+                    String(ped_observacion).trim() !== ''
+                        ? String(ped_observacion).trim()
+                        : null
+                )
+                : actual.ped_observacion
+
+        await conmysql.query(
+            `UPDATE pedidos
+             SET ped_estado = ?, ped_observacion = ?
+             WHERE ped_id = ?`,
+            [
+                estadoFinal,
+                observacionFinal,
+                pedId
+            ]
+        )
+
+        return res.json({
+            ok: true,
+            message: 'Pedido actualizado correctamente'
+        })
+
+    } catch (error) {
+        console.error('Error en putPedido:', error)
+
+        return res.status(500).json({
+            ok: false,
+            message: 'Error al actualizar el pedido'
         })
     }
 }
 
-// ACTUALIZAR ESTADO Y/O OBSERVACIÓN DEL PEDIDO - PUT / PATCH
+
+// MODIFICAR PEDIDO PARCIALMENTE - PATCH
 export const patchPedido = async (req, res) => {
     try {
-        const estadosValidos = ['PENDIENTE', 'APROBADO', 'ENTREGADO', 'ANULADO']
-        const { ped_estado, ped_observacion } = req.body
+        const pedId = parseId(req.params.id)
 
-        if (ped_estado === undefined && ped_observacion === undefined) {
+        if (!pedId) {
             return res.status(400).json({
-                message: 'Envíe ped_estado o ped_observacion para actualizar'
+                ok: false,
+                message: 'ID de pedido inválido'
             })
         }
 
-        if (ped_estado !== undefined && !estadosValidos.includes(ped_estado)) {
-            return res.status(400).json({
-                message: `Estado inválido. Use uno de: ${estadosValidos.join(', ')}`
-            })
-        }
+        const body = req.body || {}
 
-        const [pedido] = await conmysql.query(
-            'SELECT ped_id FROM pedidos WHERE ped_id = ?',
-            [req.params.id]
+        const camposPermitidos = [
+            'ped_estado',
+            'ped_observacion'
+        ]
+
+        const keysBody = Object.keys(body)
+
+        const campos = keysBody.filter(
+            campo => camposPermitidos.includes(campo)
         )
 
-        if (pedido.length === 0) {
-            return res.status(404).json({ message: 'Pedido no encontrado' })
+        if (
+            campos.length === 0 ||
+            campos.length !== keysBody.length
+        ) {
+            return res.status(400).json({
+                ok: false,
+                message: 'Envíe al menos un campo válido: ped_estado o ped_observacion'
+            })
         }
 
-        const campos = []
-        const valores = []
+        const [filas] = await conmysql.query(
+            'SELECT ped_id FROM pedidos WHERE ped_id = ?',
+            [pedId]
+        )
 
-        if (ped_estado !== undefined) {
-            campos.push('ped_estado = ?')
-            valores.push(ped_estado)
+        if (filas.length === 0) {
+            return res.status(404).json({
+                ok: false,
+                message: 'Pedido no encontrado'
+            })
         }
 
-        if (ped_observacion !== undefined) {
-            campos.push('ped_observacion = ?')
-            valores.push(ped_observacion)
-        }
+        const valores = campos.map(campo => {
+            const val = body[campo]
 
-        valores.push(req.params.id)
+            if (campo === 'ped_estado') {
+                if (val === null || String(val).trim() === '') {
+                    throw new Error('El estado del pedido no puede estar vacío')
+                }
+
+                return String(val).trim()
+            }
+
+            if (campo === 'ped_observacion') {
+                return val !== null &&
+                    val !== undefined &&
+                    String(val).trim() !== ''
+                        ? String(val).trim()
+                        : null
+            }
+
+            return val
+        })
+
+        const actualizaciones = campos
+            .map(campo => `${campo} = ?`)
+            .join(', ')
 
         await conmysql.query(
-            `UPDATE pedidos SET ${campos.join(', ')} WHERE ped_id = ?`,
-            valores
+            `UPDATE pedidos
+             SET ${actualizaciones}
+             WHERE ped_id = ?`,
+            [...valores, pedId]
         )
 
-        res.json({ message: 'Pedido actualizado correctamente' })
+        return res.json({
+            ok: true,
+            message: 'Pedido modificado parcialmente correctamente'
+        })
+
     } catch (error) {
-        console.error(error)
-        res.status(500).json({ message: 'Error al actualizar el pedido' })
+        console.error('Error en patchPedido:', error)
+
+        return res.status(400).json({
+            ok: false,
+            message: error.message || 'Error al modificar el pedido'
+        })
     }
 }
 
-// ELIMINAR PEDIDO (ELIMINA SUS DETALLES POR ON DELETE CASCADE) - DELETE
-export const deletePedido = async (req, res) => {
-    try {
-        const [result] = await conmysql.query(
-            'DELETE FROM pedidos WHERE ped_id = ?',
-            [req.params.id]
-        )
 
-        if (result.affectedRows === 0) {
-            return res.status(404).json({ message: 'Pedido no encontrado' })
+// ELIMINAR PEDIDO Y DEVOLVER STOCK - DELETE
+export const deletePedido = async (req, res) => {
+    let conexion = null
+    let transaccionActiva = false
+
+    try {
+        const pedId = parseId(req.params.id)
+
+        if (!pedId) {
+            return res.status(400).json({
+                ok: false,
+                message: 'ID de pedido inválido'
+            })
         }
 
-        res.json({ message: 'Pedido eliminado correctamente' })
+        conexion = await conmysql.getConnection()
+
+        await conexion.beginTransaction()
+        transaccionActiva = true
+
+        const [pedidoRows] = await conexion.query(
+            `SELECT ped_id
+             FROM pedidos
+             WHERE ped_id = ?
+             FOR UPDATE`,
+            [pedId]
+        )
+
+        if (pedidoRows.length === 0) {
+            await conexion.rollback()
+            transaccionActiva = false
+
+            return res.status(404).json({
+                ok: false,
+                message: 'Pedido no encontrado'
+            })
+        }
+
+        const [detalles] = await conexion.query(
+            `SELECT prod_id, det_cantidad
+             FROM pedidos_detalle
+             WHERE ped_id = ?`,
+            [pedId]
+        )
+
+        for (const det of detalles) {
+            await conexion.query(
+                `UPDATE productos
+                 SET prod_stock = prod_stock + ?
+                 WHERE prod_id = ?`,
+                [
+                    Number(det.det_cantidad),
+                    Number(det.prod_id)
+                ]
+            )
+        }
+
+        await conexion.query(
+            'DELETE FROM pedidos_detalle WHERE ped_id = ?',
+            [pedId]
+        )
+
+        await conexion.query(
+            'DELETE FROM pedidos WHERE ped_id = ?',
+            [pedId]
+        )
+
+        await conexion.commit()
+        transaccionActiva = false
+
+        return res.json({
+            ok: true,
+            message: 'Pedido eliminado correctamente'
+        })
+
     } catch (error) {
-        console.error(error)
-        res.status(500).json({ message: 'Error al eliminar el pedido' })
+
+        if (transaccionActiva && conexion) {
+            try {
+                await conexion.rollback()
+            } catch (rbError) {
+                console.error('Error en rollback:', rbError)
+            }
+        }
+
+        console.error('Error en deletePedido:', error)
+
+        return res.status(500).json({
+            ok: false,
+            message: 'Error al eliminar el pedido',
+            error: error.message
+        })
+
+    } finally {
+        if (conexion) {
+            conexion.release()
+        }
     }
 }
